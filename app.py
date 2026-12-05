@@ -15,13 +15,14 @@ VIDEO_SOURCE = os.environ.get("VIDEO_SOURCE", "traffic_real.mp4")
 if VIDEO_SOURCE == "traffic_real.mp4" and not os.path.exists(VIDEO_SOURCE):
     build_kaggle_traffic_video(VIDEO_SOURCE)
 
-# Calibration & Tripwire Constants (800x450 frame)
-TRIPWIRE_Y = 250
-ROI_Y1, ROI_Y2 = 65, 425
-MIN_CONTOUR_AREA = 1400
+# Calibrated for overhead highway CCTV (800x450 frame)
+TRIPWIRE_Y = 235
+ROI_Y1, ROI_Y2 = 45, 420
+MIN_CONTOUR_AREA = 450
+MAX_CONTOUR_AREA = 25000
 MAX_DISAPPEARED = 8
-MAX_MATCH_DIST = 75.0
-PIXELS_PER_METER = 8.5
+MAX_MATCH_DIST = 70.0
+PIXELS_PER_METER = 4.2
 SPEED_LIMIT_KMH = 80.0
 
 traffic_stats = {
@@ -37,7 +38,7 @@ traffic_stats = {
 class CentroidTracker:
     """Stateful multi-object tracker assigning persistent IDs and trajectory history."""
 
-    def __init__(self, max_disappeared=8, max_distance=75.0):
+    def __init__(self, max_disappeared=8, max_distance=70.0):
         self.next_id = 1
         self.objects = {}
         self.max_disappeared = max_disappeared
@@ -61,7 +62,6 @@ class CentroidTracker:
         del self.objects[obj_id]
 
     def update(self, detections, fps):
-        """detections: list of (cx, cy, (x, y, w, h))"""
         if len(detections) == 0:
             for obj_id in list(self.objects.keys()):
                 self.objects[obj_id]["disappeared"] += 1
@@ -78,7 +78,6 @@ class CentroidTracker:
         used_rows = set()
         used_cols = set()
 
-        # Compute pairwise Euclidean distances between existing tracks and new centroids
         pairs = []
         for r, obj_id in enumerate(obj_ids):
             ox, oy = self.objects[obj_id]["cx"], self.objects[obj_id]["cy"]
@@ -98,10 +97,9 @@ class CentroidTracker:
             dcx, dcy, bbox = detections[c]
             obj = self.objects[obj_id]
 
-            # Speed estimation from calibrated frame displacement
             px_per_sec = dist * fps
             kmh = (px_per_sec / PIXELS_PER_METER) * 3.6
-            if 5.0 <= kmh <= 180.0:
+            if 10.0 <= kmh <= 160.0:
                 obj["speeds"].append(kmh)
 
             obj["prev_cy"] = obj["cy"]
@@ -114,14 +112,12 @@ class CentroidTracker:
             used_rows.add(r)
             used_cols.add(c)
 
-        # Handle unmatched existing tracks
         for r, obj_id in enumerate(obj_ids):
             if r not in used_rows:
                 self.objects[obj_id]["disappeared"] += 1
                 if self.objects[obj_id]["disappeared"] > self.max_disappeared:
                     self.deregister(obj_id)
 
-        # Register unmatched new detections
         for c, (dcx, dcy, bbox) in enumerate(detections):
             if c not in used_cols:
                 self.register(dcx, dcy, bbox)
@@ -140,9 +136,10 @@ def generate_frames():
     recording_done = False
     snapshot_saved = False
 
-    bg_sub = cv2.createBackgroundSubtractorMOG2(history=400, varThreshold=45, detectShadows=True)
-    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    # Fast adaptation (history=120) handles stitched CCTV clip transitions cleanly
+    bg_sub = cv2.createBackgroundSubtractorMOG2(history=120, varThreshold=32, detectShadows=True)
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 
     tracker = CentroidTracker(max_disappeared=MAX_DISAPPEARED, max_distance=MAX_MATCH_DIST)
     recent_crossed_speeds = deque(maxlen=30)
@@ -166,7 +163,7 @@ def generate_frames():
 
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             tracker = CentroidTracker(max_disappeared=MAX_DISAPPEARED, max_distance=MAX_MATCH_DIST)
-            bg_sub = cv2.createBackgroundSubtractorMOG2(history=400, varThreshold=45, detectShadows=True)
+            bg_sub = cv2.createBackgroundSubtractorMOG2(history=120, varThreshold=32, detectShadows=True)
             prev_gray = None
             ret, frame = cap.read()
             if not ret:
@@ -182,15 +179,14 @@ def generate_frames():
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, open_kernel)
         fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, close_kernel)
 
-        # Mask out top/bottom borders to focus on active highway zone
         roi_mask = np.zeros_like(fg_mask)
-        roi_mask[ROI_Y1:ROI_Y2, 40:760] = fg_mask[ROI_Y1:ROI_Y2, 40:760]
+        roi_mask[ROI_Y1:ROI_Y2, 30:770] = fg_mask[ROI_Y1:ROI_Y2, 30:770]
 
-        # 2. Shi-Tomasi Corners + Lucas-Kanade Optical Flow on Foreground Vehicles
+        # 2. Shi-Tomasi Corners + Lucas-Kanade Optical Flow on Moving Vehicles
         flow_canvas = np.zeros_like(frame)
         if prev_gray is not None:
             p0 = cv2.goodFeaturesToTrack(
-                prev_gray, mask=roi_mask, maxCorners=90, qualityLevel=0.22, minDistance=7, blockSize=7
+                prev_gray, mask=roi_mask, maxCorners=100, qualityLevel=0.20, minDistance=6, blockSize=7
             )
             if p0 is not None and len(p0) > 0:
                 p1, status, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray, p0, None, **lk_params)
@@ -201,9 +197,9 @@ def generate_frames():
                         nx, ny = new_pt.ravel()
                         ox, oy = old_pt.ravel()
                         disp = math.hypot(nx - ox, ny - oy)
-                        if 1.2 <= disp <= 45.0:
-                            ex = int(ox + (nx - ox) * 2.2)
-                            ey = int(oy + (ny - oy) * 2.2)
+                        if 1.0 <= disp <= 45.0:
+                            ex = int(ox + (nx - ox) * 2.5)
+                            ey = int(oy + (ny - oy) * 2.5)
                             cv2.arrowedLine(frame, (int(ox), int(oy)), (ex, ey), (0, 255, 255), 2, tipLength=0.35)
                             cv2.arrowedLine(flow_canvas, (int(ox), int(oy)), (ex, ey), (56, 189, 248), 2, tipLength=0.35)
 
@@ -213,7 +209,8 @@ def generate_frames():
         contours, _ = cv2.findContours(roi_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         detections = []
         for cnt in contours:
-            if cv2.contourArea(cnt) >= MIN_CONTOUR_AREA:
+            area = cv2.contourArea(cnt)
+            if MIN_CONTOUR_AREA <= area <= MAX_CONTOUR_AREA:
                 x, y, w, h = cv2.boundingRect(cnt)
                 cx, cy = x + w // 2, y + h // 2
                 detections.append((cx, cy, (x, y, w, h)))
@@ -227,15 +224,17 @@ def generate_frames():
         else:
             tripwire_color = (0, 215, 255)
 
-        cv2.line(frame, (50, TRIPWIRE_Y), (750, TRIPWIRE_Y), tripwire_color, 3)
-        cv2.putText(frame, "VIRTUAL COUNTING TRIPWIRE", (55, TRIPWIRE_Y - 10),
+        cv2.line(frame, (40, TRIPWIRE_Y), (760, TRIPWIRE_Y), tripwire_color, 3)
+        cv2.putText(frame, "VIRTUAL COUNTING TRIPWIRE", (48, TRIPWIRE_Y - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.52, tripwire_color, 2)
 
         # 4. Evaluate Tripwire Crossing, Trajectory Trails & Speed Alerts
+        active_visible = 0
         for obj_id, obj in tracked_objects.items():
             if obj["disappeared"] > 0:
                 continue
 
+            active_visible += 1
             x, y, w, h = obj["bbox"]
             cx, cy = obj["cx"], obj["cy"]
             prev_cy = obj["prev_cy"]
@@ -244,7 +243,6 @@ def generate_frames():
             is_overspeed = avg_obj_speed > SPEED_LIMIT_KMH
             box_color = (0, 0, 255) if is_overspeed else (0, 225, 0)
 
-            # Draw bounding box & trajectory trail
             cv2.rectangle(frame, (x, y), (x + w, y + h), box_color, 2)
             pts = list(obj["history"])
             for i in range(1, len(pts)):
@@ -255,7 +253,6 @@ def generate_frames():
                 tag += " [OVERSPEED]"
             cv2.putText(frame, tag, (x, max(25, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, box_color, 2)
 
-            # Check Virtual Tripwire Crossing (Sign Change)
             if not obj["counted"]:
                 if prev_cy < TRIPWIRE_Y <= cy:
                     obj["counted"] = True
@@ -277,7 +274,6 @@ def generate_frames():
             if recent_crossed_speeds:
                 traffic_stats["avg_speed"] = round(sum(recent_crossed_speeds) / len(recent_crossed_speeds), 1)
 
-            # Log Overspeed Violation Snapshot Once per Vehicle ID
             if is_overspeed and not obj["overspeed_logged"] and len(obj["speeds"]) >= 3:
                 obj["overspeed_logged"] = True
                 traffic_stats["overspeed_alerts"] += 1
@@ -299,8 +295,8 @@ def generate_frames():
                f"OVERSPEED: {traffic_stats['overspeed_alerts']}")
         cv2.putText(frame, hud, (14, 439), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (248, 250, 252), 1)
 
-        # Auto-save a clean detection screenshot on the 2nd vehicle crossing
-        if not snapshot_saved and traffic_stats["total"] >= 2:
+        # Save screenshot once vehicles are actively tracked & counted
+        if not snapshot_saved and traffic_stats["total"] >= 1 and active_visible >= 2:
             cv2.imwrite("logs/detection_snapshot.jpg", frame)
             snapshot_saved = True
             print("[INFO] Detection screenshot saved: logs/detection_snapshot.jpg", flush=True)
